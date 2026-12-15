@@ -10,6 +10,9 @@ import requests
 import streamlit as st
 from openai import OpenAI
 
+DEFAULT_MODEL_ID = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
+
 st.set_page_config(page_title="Advanced SEO Content Funnel", layout="wide")
 st.title("Advanced One-Click SEO Automation Funnel")
 
@@ -17,7 +20,7 @@ st.title("Advanced One-Click SEO Automation Funnel")
 for key, default in [
     ("fetched_models", []),
     ("result_df", None),
-    ("trends_fetched", []),
+    ("last_title_col", None),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -100,7 +103,7 @@ def extract_json_object(raw_text: str) -> dict:
         match = re.search(r"\{.*\}", cleaned, re.DOTALL)
         if match:
             return json.loads(match.group(0))
-        raise ValueError(f"Valid JSON nahi mila. Model reply: {cleaned[:180]}")
+        raise ValueError(f"Valid JSON nahi mila. Model reply: {cleaned[:200]}")
 
 
 def process_single_row(
@@ -118,6 +121,7 @@ def process_single_row(
     use_autocomplete: bool,
     primary_country: str,
     temperature: float,
+    max_tokens: int,
     delay: float,
 ) -> tuple[int, dict]:
     readable_title = normalize_input_title(raw_title)
@@ -136,7 +140,7 @@ def process_single_row(
     ac_hint = ", ".join(ac_terms) if ac_terms else "None"
     extra_kw = custom_keywords.strip() if custom_keywords.strip() else "None"
 
-    prompt = f"""You are an SEO metadata generator for an English entertainment/video catalog.
+    prompt = f"""You are an SEO metadata generator for an English video catalog.
 Original Title: "{readable_title}"
 Regional Trends (use only if naturally relevant): {trend_hint}
 Search Suggestions: {ac_hint}
@@ -157,11 +161,22 @@ Return ONLY a valid raw JSON object (no markdown, no explanation) with these exa
         try:
             response = client.chat.completions.create(
                 model=model_id.strip(),
-                messages=[{"role": "user", "content": prompt}],
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You output only compact, strictly valid JSON with no preamble or markdown fences.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
                 temperature=temperature,
-                max_tokens=700,
+                max_tokens=max_tokens,
             )
-            content = response.choices[0].message.content or ""
+            msg = response.choices[0].message
+            content = (msg.content or "").strip()
+            if not content:
+                reasoning = getattr(msg, "reasoning_content", "") or ""
+                content = reasoning.strip()
+
             data = extract_json_object(content)
 
             rewritten = clean_output_title(data.get("rewritten_title", readable_title))
@@ -181,7 +196,7 @@ Return ONLY a valid raw JSON object (no markdown, no explanation) with these exa
         except Exception as e:
             last_error = str(e)
             if "404" in last_error or "401" in last_error:
-                break  # Wrong model ID ya wrong API key par retry ka fayda nahi
+                break
             time.sleep(1.5 * (attempt + 1))
 
     fallback_title = clean_output_title(readable_title)
@@ -200,13 +215,13 @@ with st.sidebar:
     st.header("1. API & Model Setup")
     base_url = st.text_input(
         "API Base URL",
-        value="https://integrate.api.nvidia.com/v1",
-        help="NVIDIA NIM default hai. Zaroorat ho to OpenRouter/custom endpoint daal sakte hain.",
+        value=DEFAULT_BASE_URL,
+        help="NVIDIA NIM default hai. Zaroorat ho to koi bhi OpenAI-compatible URL daal sakte hain.",
     )
     default_key = st.secrets.get("NVIDIA_API_KEY", "") if hasattr(st, "secrets") else ""
-    api_key = st.text_input("API Key", value=default_key, type="password")
+    api_key = st.text_input("NVIDIA API Key", value=default_key, type="password")
 
-    if st.button("Fetch Available Models (Fix 404)", use_container_width=True):
+    if st.button("Fetch Available Models (Optional)", use_container_width=True):
         if not api_key:
             st.error("Pehle API Key daalein.")
         else:
@@ -218,27 +233,26 @@ with st.sidebar:
                     st.session_state["fetched_models"] = models
                     st.success(f"{len(models)} live models mile!")
 
-    selected_from_list = ""
+    selected_model = DEFAULT_MODEL_ID
     if st.session_state["fetched_models"]:
         filter_kw = st.text_input("Model filter karein", value="nemotron")
         filtered = [
             m for m in st.session_state["fetched_models"]
             if filter_kw.lower() in m.lower()
         ] or st.session_state["fetched_models"]
-        selected_from_list = st.selectbox("Live Model chunein", filtered)
+        default_idx = filtered.index(DEFAULT_MODEL_ID) if DEFAULT_MODEL_ID in filtered else 0
+        selected_model = st.selectbox("Fetched Model chunein", filtered, index=default_idx)
 
-    manual_model_id = st.text_input(
-        "Ya Exact Model ID manually enter karein",
-        value=selected_from_list,
-        placeholder="Upar 'Fetch Available Models' dabakar exact ID chunein",
-    )
-    active_model_id = manual_model_id.strip()
+    active_model_id = st.text_input(
+        "Active Model ID",
+        value=selected_model,
+    ).strip()
 
     if st.button("Test API Connection (1 Test Call)", use_container_width=True):
         if not api_key or not active_model_id:
             st.error("API Key aur Model ID dono zaroori hain.")
         else:
-            with st.spinner("Testing model..."):
+            with st.spinner(f"Testing {active_model_id}..."):
                 _, test_res = process_single_row(
                     idx=0,
                     raw_title="Top-10-Action-Movie-Highlights-In-HD",
@@ -254,6 +268,7 @@ with st.sidebar:
                     use_autocomplete=False,
                     primary_country="US",
                     temperature=0.4,
+                    max_tokens=2048,
                     delay=0.0,
                 )
                 if test_res["Status"] == "Success":
@@ -272,7 +287,7 @@ with st.sidebar:
         "Custom Extra Keywords (Optional)",
         placeholder="e.g. full hd, latest, trending, viral",
     )
-    use_autocomplete = st.checkbox("Google Search Autocomplete use karein (thoda slow par accurate)", value=False)
+    use_autocomplete = st.checkbox("Google Search Autocomplete use karein", value=False)
 
     st.divider()
     st.header("3. Output & Speed Settings")
@@ -280,6 +295,7 @@ with st.sidebar:
     num_categories = st.number_input("Min Categories", min_value=1, max_value=15, value=5)
     num_tags = st.number_input("Min Tags", min_value=5, max_value=40, value=20)
     temperature = st.slider("Creativity (Temperature)", 0.1, 1.0, 0.5, 0.1)
+    max_tokens = st.slider("Max Output Tokens", 512, 4096, 2048, 256, help="Thinking models ke liye 2048 safe rehta hai.")
     max_workers = st.slider("Parallel Speed (Workers)", 1, 5, 2, help="Rate limit aaye to 1 par rakhein.")
     batch_delay = st.slider("Delay per row (seconds)", 0.0, 2.0, 0.2, 0.1)
 
@@ -291,7 +307,7 @@ with st.sidebar:
 
 # ==================== TRENDS BAR ====================
 trends_list, trends_map = fetch_multi_country_trends(manual_countries)
-primary_country = (manual_countries.split(",")[0].strip().upper() or "US")
+primary_country = manual_countries.split(",")[0].strip().upper() or "US"
 if trends_list:
     with st.expander(f"Live Trends Loaded ({len(trends_list)} keywords from {manual_countries.upper()})", expanded=False):
         for c_code, c_items in trends_map.items():
@@ -306,16 +322,16 @@ with tab_single:
     single_input = st.text_input("Koi ek title paste karein (hyphens ho to bhi chalega)")
     if st.button("Generate SEO Metadata", key="single_btn"):
         if not api_key or not active_model_id:
-            st.error("Sidebar me API Key aur valid Model ID set karein.")
+            st.error("Sidebar me API Key aur Model ID set karein.")
         elif not single_input.strip():
             st.warning("Title enter karein.")
         else:
             with st.spinner("Generating..."):
                 _, out = process_single_row(
                     0, single_input, base_url, api_key, active_model_id,
-                    trends_list, custom_keywords, num_categories, num_tags,
-                    max_title_len, custom_instruction, use_autocomplete,
-                    primary_country, temperature, 0.0
+                    trends_list, custom_keywords, int(num_categories), int(num_tags),
+                    int(max_title_len), custom_instruction, use_autocomplete,
+                    primary_country, float(temperature), int(max_tokens), 0.0
                 )
                 if out["Status"] == "Success":
                     st.success("Done!")
@@ -352,7 +368,7 @@ with tab_bulk:
 
         if st.button("Start Bulk Processing", type="primary"):
             if not api_key or not active_model_id:
-                st.error("Sidebar me pehle API Key daalein aur 'Fetch Available Models' se sahi Model ID chunein.")
+                st.error("Sidebar me API Key aur Model ID check karein.")
                 st.stop()
 
             work_df = df.iloc[int(start_row):int(end_row)].copy().reset_index(drop=True)
@@ -362,6 +378,7 @@ with tab_bulk:
                 if len(work_df) < before:
                     st.info(f"{before - len(work_df)} duplicate titles hata diye gaye.")
 
+            st.session_state["last_title_col"] = title_col
             progress = st.progress(0)
             status_box = st.empty()
             results_map = {}
@@ -387,6 +404,7 @@ with tab_bulk:
                         use_autocomplete,
                         primary_country,
                         float(temperature),
+                        int(max_tokens),
                         float(batch_delay),
                     ): i
                     for i in range(total)
@@ -406,6 +424,7 @@ with tab_bulk:
     # Results, Retry Failed, aur Download Section
     if st.session_state["result_df"] is not None:
         final_df = st.session_state["result_df"]
+        retry_col = st.session_state.get("last_title_col") or final_df.columns[0]
         success_count = int((final_df["Status"] == "Success").sum())
         fail_count = int((final_df["Status"] == "Failed").sum())
 
@@ -420,7 +439,7 @@ with tab_bulk:
             for count, idx in enumerate(failed_indices, start=1):
                 _, res = process_single_row(
                     idx,
-                    str(final_df.at[idx, title_col]),
+                    str(final_df.at[idx, retry_col]),
                     base_url,
                     api_key,
                     active_model_id,
@@ -433,6 +452,7 @@ with tab_bulk:
                     use_autocomplete,
                     primary_country,
                     float(temperature),
+                    int(max_tokens),
                     float(batch_delay),
                 )
                 for col_name, val in res.items():
