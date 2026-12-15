@@ -17,7 +17,7 @@ with st.sidebar:
     default_key = st.secrets.get("NVIDIA_API_KEY", "") if hasattr(st, "secrets") else ""
     api_key = st.text_input("NVIDIA API Key", value=default_key, type="password")
     model_id = st.text_input(
-        "NVIDIA Model ID (dashboard se verify karein)",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
         value="nvidia/nemotron-3.5-super"
     )
     geo = st.selectbox("Target Country (Trends)", ["US", "GB", "CA", "AU", "IN"], index=0)
